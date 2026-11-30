@@ -1,0 +1,27 @@
+[package]
+name = "invoice-registry"
+description = "Soroban invoice registry and SEP-41 settlement escrow for StellarBills"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.91.0"
+license = "Apache-2.0"
+repository = "https://github.com/techAlhaji/bill-generator-backend"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { version = "30.0.0" }
+
+[dev-dependencies]
+soroban-sdk = { version = "30.0.0", features = ["testutils"] }
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true

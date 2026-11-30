@@ -22,6 +22,13 @@ export async function publicRoutes(fastify: FastifyInstance) {
     return reply.status(200).send({ data: result });
   });
 
+  // Chain-first sync: settles the invoice from its on-chain paid event.
+  fastify.post('/public/invoices/:publicToken/sync', async (req, reply) => {
+    const { publicToken } = PublicTokenParamSchema.parse(req.params);
+    const result = await publicService.syncInvoiceFromChain(publicToken);
+    return reply.status(200).send({ data: result });
+  });
+
   // Lightweight status polling
   fastify.get('/public/invoices/:publicToken/status', async (req, reply) => {
     const { publicToken } = PublicTokenParamSchema.parse(req.params);

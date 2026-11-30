@@ -2,6 +2,7 @@ import { buildApp } from './app.js';
 import { env } from './config/env.js';
 import { logger } from './logger/index.js';
 import { prisma } from './db/prisma.js';
+import { eventIndexerService } from './modules/onchain/event-indexer.service.js';
 
 async function startServer() {
   try {
@@ -12,6 +13,9 @@ async function startServer() {
     logger.info('PostgreSQL database connection established successfully');
 
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
+
+    // Persist Soroban events beyond the RPC retention window.
+    eventIndexerService.start();
 
     logger.info(
       {
@@ -28,6 +32,7 @@ async function startServer() {
     const shutdown = async (signal: string) => {
       logger.info(`Received ${signal}. Shutting down gracefully...`);
       try {
+        eventIndexerService.stop();
         await app.close();
         await prisma.$disconnect();
         logger.info('Server and database connections closed cleanly.');

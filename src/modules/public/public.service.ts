@@ -2,6 +2,7 @@ import { InvoiceStatus } from '@prisma/client';
 import { prisma } from '../../db/prisma.js';
 import { Errors } from '../../errors/problem-details.js';
 import { generateInvoicePdf } from '../../utils/pdf.js';
+import { onchainInvoiceService } from '../onchain/onchain-invoice.service.js';
 
 export class PublicService {
   /**
@@ -92,6 +93,46 @@ export class PublicService {
       status: effectiveStatus,
       paidAt: invoice.paidAt ? invoice.paidAt.toISOString() : null,
       txHash: invoice.onchainTxHash,
+    };
+  }
+
+  /**
+   * Chain-first settlement sync: reads the InvoiceRegistry contract and, when
+   * the contract reports the invoice paid, records the settlement. Payers never
+   * need to prove payment themselves.
+   */
+  async syncInvoiceFromChain(publicToken: string) {
+    const invoice = await prisma.invoice.findUnique({
+      where: { publicToken },
+      include: { merchant: true },
+    });
+
+    if (!invoice || invoice.status === InvoiceStatus.DRAFT) {
+      throw Errors.notFound('Invoice not found or has not yet been issued.');
+    }
+
+    if (!invoice.onchainInvoiceId) {
+      throw Errors.unprocessableEntity(
+        'Invoice has not been registered on the Soroban InvoiceRegistry.',
+        'INVOICE_NOT_ANCHORED'
+      );
+    }
+
+    const result = await onchainInvoiceService.settleFromChain(invoice);
+
+    const refreshed = await prisma.invoice.findUnique({
+      where: { id: invoice.id },
+      select: { status: true, paidAt: true, onchainTxHash: true },
+    });
+
+    return {
+      invoiceNumber: invoice.invoiceNumber,
+      onchainInvoiceId: invoice.onchainInvoiceId,
+      status: refreshed?.status ?? invoice.status,
+      paidAt: refreshed?.paidAt ? refreshed.paidAt.toISOString() : null,
+      txHash: refreshed?.onchainTxHash ?? null,
+      synced: result.synced,
+      reason: result.reason ?? null,
     };
   }
 

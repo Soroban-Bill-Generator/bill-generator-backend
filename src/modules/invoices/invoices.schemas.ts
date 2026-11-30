@@ -79,6 +79,15 @@ export const ListInvoicesQuerySchema = z.object({
   currencyType: CurrencyTypeEnum.optional(),
 });
 
+export const SubmitOnchainXdrSchema = z.object({
+  signedXdr: z
+    .string()
+    .min(1, 'signedXdr is required')
+    .max(200_000, 'signedXdr is too large')
+    .describe('Base64-encoded, merchant-signed Soroban transaction envelope'),
+});
+
 export type CreateInvoiceInput = z.infer<typeof CreateInvoiceSchema>;
 export type UpdateInvoiceInput = z.infer<typeof UpdateInvoiceSchema>;
 export type ListInvoicesQuery = z.infer<typeof ListInvoicesQuerySchema>;
+export type SubmitOnchainXdrInput = z.infer<typeof SubmitOnchainXdrSchema>;

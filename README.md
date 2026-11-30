@@ -5,7 +5,7 @@
 <h1 align="center">StellarBills — Backend REST API</h1>
 
 <p align="center">
-  <strong>Production-grade Fastify TypeScript backend engine, cryptographic payment verification service, and PDF invoicing pipeline for Stellar.</strong>
+  <strong>Soroban-first invoicing engine: an in-repo Rust smart contract, chain-authoritative settlement verification, and a production Fastify/PostgreSQL API.</strong>
 </p>
 
 <p align="center">
@@ -34,9 +34,12 @@
 The **StellarBills Backend API** powers commercial invoicing, CRM directory management, PDF generation, and automated cryptographic payment reconciliation on Stellar. 
 
 ### Core Architectural Capabilities
-- **Hybrid Cryptographic Payment Verification:** Zero-trust payment verification connecting directly to **Stellar Horizon** (for Stellar Classic payments) and **Soroban RPC** (for Protocol 22 smart contract payments). Frontend payment confirmation signals are never trusted.
+- **Soroban Is the Source of Truth:** The `InvoiceRegistry` contract in [`contracts/invoice-registry`](./contracts/invoice-registry) stores invoice terms and executes settlement through a SEP-41 token transfer. The backend indexes chain state; it never marks an invoice paid because a client said so.
+- **Proof-Based Soroban Verification:** A Soroban payment is accepted only when a successful transaction contains the contract's typed `paid` event for that exact invoice, with a matching issuer, token and amount. A transaction hash alone is rejected.
+- **Chain-First Reconciliation:** A background worker and a public `POST /public/invoices/:token/sync` endpoint settle invoices from on-chain `paid` events, so payers never need to call the verification endpoint after paying.
+- **Crash-Safe On-Chain Issuance:** The API prepares an unsigned `create_invoice` transaction, the merchant signs it with their own wallet, and the API submits and verifies the on-chain record against the database terms. The backend never holds merchant keys.
 - **Zero Floating-Point Arithmetic:** All quantities are scaled by integer factor $10^4$ and prices/balances are stored strictly in integer base minor units (stroops or cents) using native `BigInt` to eliminate rounding errors.
-- **RFC 8785 Canonical Hashing:** Computes deterministic SHA-256 digests of canonical invoice JSON matching on-chain Soroban commitments.
+- **RFC 8785 Canonical Hashing:** Computes deterministic SHA-256 digests of canonical invoice JSON, committed on-chain as the invoice `content_hash`.
 - **Tamper-Evident Vector PDF Invoices:** Built-in PDFKit vector generator rendering print-ready commercial invoices with embedded QR codes and payment metadata.
 - **RFC 7807 Problem Details:** Unified `application/problem+json` error reporting across all endpoints.
 
@@ -57,7 +60,9 @@ The **StellarBills Backend API** powers commercial invoicing, CRM directory mana
 | **HTTP Framework** | Fastify v5 | Schema validation, Helmet security headers, CORS, rate-limiting, Pino logging |
 | **Database & ORM** | PostgreSQL 16 + Prisma | ACID serializable transactions, row-level locks, replay prevention |
 | **Authentication** | JWT & Stellar SEP-10 | Dual authentication supporting password or Web3 cryptographic wallet challenges |
-| **Blockchain Clients** | `@stellar/stellar-sdk` | Horizon REST client, Soroban RPC client, XDR transaction decoders |
+| **Soroban Contract** | Rust + `soroban-sdk` 30 | `InvoiceRegistry`: invoice storage, SEP-41 settlement, typed events, TTL bumping |
+| **Contract Tests** | `soroban-sdk` testutils | 12 tests against the real host with a Stellar Asset Contract token |
+| **Blockchain Clients** | `@stellar/stellar-sdk` | Soroban RPC simulations, event decoding, unsigned transaction preparation; Horizon for legacy classic settlement |
 | **Validation** | Zod v3 | Strict boundary validation for addresses, hashes, UUIDs, and quantities |
 | **Testing** | Vitest | Integration and unit testing with native TypeScript execution |
 
@@ -76,9 +81,13 @@ The API is fully documented in [`openapi.yaml`](./openapi.yaml):
 | `GET` | `/api/v1/invoices` | Protected | Lists merchant invoices with filters and pagination |
 | `POST` | `/api/v1/invoices` | Protected | Creates draft invoice with line items and math validation |
 | `POST` | `/api/v1/invoices/:id/issue` | Protected | Issues invoice, creates capability URL, anchors hash |
+| `GET` | `/api/v1/invoices/:id/onchain` | Protected | Reads the contract record next to the database record |
+| `POST` | `/api/v1/invoices/:id/onchain/prepare-issue` | Protected | Returns an unsigned `create_invoice` XDR for the merchant to sign |
+| `POST` | `/api/v1/invoices/:id/onchain/submit` | Protected | Submits the signed XDR and verifies the on-chain terms |
 | `GET` | `/api/v1/invoices/:id/pdf` | Protected | Generates high-resolution vector PDF invoice |
 | `GET` | `/api/v1/public/invoices/:token` | Public | Sanitized payer view (scrubs internal IDs & notes) |
-| `POST` | `/api/v1/public/invoices/:token/verify-payment` | Public | Cryptographic payment settlement verification |
+| `POST` | `/api/v1/public/invoices/:token/verify-payment` | Public | Proof-based Soroban or Horizon settlement verification |
+| `POST` | `/api/v1/public/invoices/:token/sync` | Public | Settles the invoice from its on-chain `paid` event |
 
 ---
 
@@ -87,6 +96,7 @@ The API is fully documented in [`openapi.yaml`](./openapi.yaml):
 ### Prerequisites
 - Node.js v22+ or v24+
 - PostgreSQL 15+ (local or containerized)
+- Rust 1.91+ with the `wasm32v1-none` target and Stellar CLI v30+ (only for contract work)
 
 ```bash
 # 1. Clone repository
@@ -104,12 +114,41 @@ cp .env.example .env
 npm run prisma:generate
 npm run prisma:migrate:dev
 
-# 5. Start development server
+# 5. Build and test the Soroban contract
+npm run contract:test
+npm run contract:build
+
+# 6. Deploy the contract to testnet (funded SERVER_SIGNER_SECRET_KEY required)
+SERVER_SIGNER_SECRET_KEY=S... npm run deploy:testnet
+# Put the resulting contract ID in INVOICE_REGISTRY_CONTRACT_ID, then set
+# SOROBAN_SIMULATION_SOURCE to a funded public key for read-only simulations.
+
+# 7. Start development server
 npm run dev
 
-# 6. Run test suite
+# 8. Run the backend test suite
 npm test
 ```
+
+### Testnet deployment
+
+The current testnet deployment is recorded in [`deployed_contract.json`](./deployed_contract.json):
+`CCPOJCFXPRZF46IYXJLLRDVMBR6J4MGNWJGLTH7XN7U3IGY7IKV66IQP` (ABI v1). The environment
+templates point at this contract and at the funded simulation source.
+
+### On-chain invoice lifecycle
+
+1. Merchant creates and issues an invoice in the API; the canonical hash and
+   `onchainInvoiceId` are derived.
+2. `POST /invoices/:id/onchain/prepare-issue` returns an unsigned
+   `create_invoice` transaction.
+3. The merchant signs it in their wallet and posts the envelope to
+   `POST /invoices/:id/onchain/submit`; the API verifies the stored issuer,
+   token, amount, memo and content hash before recording the registration.
+4. Payer calls `pay_invoice(payer, invoice_id)`; the contract pulls the exact
+   amount and emits `("paid", invoice_id)`.
+5. The payer (or a background worker) calls the verify/sync endpoint; the API
+   decodes the event and settles the database.
 
 ---
 
@@ -120,9 +159,13 @@ bill-generator-backend/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml               # Automated build, PostgreSQL service, migrate & test
+├── contracts/
+│   └── invoice-registry/        # Soroban contract (Rust), tests and deploy docs
+│       ├── src/lib.rs           # Invoice storage, SEP-41 settlement, events
+│       └── src/test.rs          # 12 host-level tests
 ├── docs/
 │   ├── INTEGRATION_SPEC.md      # Detailed REST API specification
-│   └── PAYMENT_VERIFICATION_DESIGN.md # Zero-trust cryptographic verification guide
+│   └── PAYMENT_VERIFICATION_DESIGN.md # Proof-based verification guide
 ├── prisma/
 │   ├── schema.prisma            # Relational PostgreSQL schema
 │   └── migrations/              # Applied SQL migrations
@@ -138,10 +181,11 @@ bill-generator-backend/
 │   │   ├── clients/             # CRM client directory
 │   │   ├── invoices/            # Invoicing state machine & canonical hash
 │   │   ├── merchant/            # Merchant profile & settings
-│   │   ├── payment/             # Hybrid Horizon & Soroban verification
+│   │   ├── onchain/             # Chain reads, issuance, event-driven settlement
+│   │   ├── payment/             # Proof-based Soroban & Horizon verification
 │   │   └── public/              # Sanitized public payer capability portal
 │   ├── routes/                  # Route declarations (/api/v1)
-│   ├── stellar/                 # Horizon and Soroban RPC clients
+│   ├── stellar/                 # Soroban state/event client and Horizon client
 │   └── utils/                   # Zero-float math, canonical hashing, PDFKit
 ├── openapi.yaml                 # Complete OpenAPI 3.0.3 specification
 ├── CONTRIBUTING.md              # Issue claiming workflow (.take) and guidelines
