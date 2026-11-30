@@ -18,6 +18,12 @@ const envSchema = z.object({
   HORIZON_URL: z.string().url().default('https://horizon-testnet.stellar.org'),
   SOROBAN_RPC_URL: z.string().url().default('https://soroban-testnet.stellar.org'),
   INVOICE_REGISTRY_CONTRACT_ID: z.string().default('CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'),
+  // Public account used only as the source for read-only Soroban simulations.
+  SOROBAN_SIMULATION_SOURCE: z
+    .string()
+    .regex(/^G[A-Z2-7]{55}$/, 'Invalid Stellar public key format')
+    .optional(),
+  SOROBAN_EVENT_INDEXER_INTERVAL_MS: z.coerce.number().int().min(5_000).default(60_000),
   SERVER_SIGNER_SECRET_KEY: z
     .string()
     .regex(/^S[A-Z2-7]{55}$/, 'Invalid Stellar secret key format')

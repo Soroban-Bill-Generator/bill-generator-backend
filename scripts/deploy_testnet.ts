@@ -19,12 +19,15 @@ dotenv.config();
 const SOROBAN_RPC_URL = process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org';
 const HORIZON_URL = process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org';
 const NETWORK_PASSPHRASE = Networks.TESTNET;
-const SECRET_KEY =
-  process.env.SERVER_SIGNER_SECRET_KEY ||
-  'SC6WBWPGSIELKLKKRCY5GOIIF3JIJTS2GDKSJD7K6M6MHR3G3RI7EXYP';
+const SECRET_KEY = process.env.SERVER_SIGNER_SECRET_KEY;
+if (!SECRET_KEY) {
+  throw new Error(
+    'SERVER_SIGNER_SECRET_KEY is required. Export the deployer secret key; it must never be committed.'
+  );
+}
 
 /**
- * Robust polling for Protocol 22 transaction completion using raw RPC responses,
+ * Robust polling for Soroban transaction completion using raw RPC responses,
  * bypassing SDK's TransactionMetaV4 parsing mismatch.
  */
 async function pollRawTransaction(
@@ -71,10 +74,14 @@ async function main() {
   console.log(`   Current Sequence: ${account.sequence}\n`);
 
   // 3. Read Compiled WASM File
-  const wasmPath = path.resolve('../bill-generator-contracts/invoice_registry.wasm');
+  const wasmPath = path.resolve(
+    'contracts/invoice-registry/target/wasm32v1-none/release/invoice_registry.wasm'
+  );
   console.log(`3. Reading contract binary from: ${wasmPath}`);
   if (!fs.existsSync(wasmPath)) {
-    throw new Error(`WASM file not found at ${wasmPath}`);
+    throw new Error(
+      `WASM file not found at ${wasmPath}. Run "npm run contract:build" first.`
+    );
   }
   const wasmBytes = fs.readFileSync(wasmPath);
   const wasmHash = crypto.createHash('sha256').update(wasmBytes).digest();
@@ -218,6 +225,21 @@ async function main() {
     }
   }
 
+  // 7b. Verify the deployed ABI version matches the in-repo contract.
+  const versionTx = new TransactionBuilder(account, {
+    fee: '100',
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .setTimeout(300)
+    .addOperation(contract.call('version'))
+    .build();
+  const simVersion = await rpcServer.simulateTransaction(versionTx);
+  if (!rpc.Api.isSimulationSuccess(simVersion) || !simVersion.result?.retval) {
+    throw new Error('Failed to simulate version query on deployed contract.');
+  }
+  const deployedVersion = Number(simVersion.result.retval.value());
+  console.log(`   Contract ABI version: ${deployedVersion}`);
+
   console.log(`   Contract admin read from contract state: ${adminAddress}`);
   if (adminAddress !== deployer.publicKey()) {
     console.warn(`   Admin address mismatch: expected ${deployer.publicKey()}, got ${adminAddress}`);
@@ -232,6 +254,8 @@ async function main() {
     rpcUrl: SOROBAN_RPC_URL,
     horizonUrl: HORIZON_URL,
     contractName: 'InvoiceRegistry',
+    source: 'contracts/invoice-registry',
+    abiVersion: deployedVersion,
     contractId: deployedContractId,
     wasmHash: wasmHash.toString('hex'),
     deployerAddress: deployer.publicKey(),

@@ -1,11 +1,12 @@
-import { PaymentMethod, PaymentStatus, InvoiceStatus } from '@prisma/client';
+import { PaymentMethod, PaymentStatus, InvoiceStatus, CurrencyType } from '@prisma/client';
 import { prisma } from '../../db/prisma.js';
 import { Errors } from '../../errors/problem-details.js';
 import { logger } from '../../logger/index.js';
 import { parseDecimalStringToStroops } from '../../utils/math.js';
 import { horizonClient } from '../../stellar/horizon.client.js';
-import { sorobanClient } from '../../stellar/soroban.client.js';
+import { sorobanClient, SorobanVerificationError } from '../../stellar/soroban.client.js';
 import { VerifyPaymentInput } from '../public/public.schemas.js';
+import { resolveInvoiceToken } from '../onchain/onchain-invoice.service.js';
 
 export class PaymentVerificationService {
   /**
@@ -73,7 +74,29 @@ export class PaymentVerificationService {
       };
     }
 
-    // 3. Dispatch to verification pipeline depending on payment method
+    // 3. Reject mismatched rails before any network call
+    const canSettleThroughSoroban =
+      invoice.currencyType === CurrencyType.SOROBAN_TOKEN ||
+      invoice.currencyType === CurrencyType.NATIVE_XLM;
+
+    if (input.paymentMethod === PaymentMethod.SOROBAN_TOKEN && !canSettleThroughSoroban) {
+      throw Errors.paymentVerificationFailed(
+        'Soroban settlement requires an invoice denominated in a Soroban token.',
+        'PAYMENT_METHOD_MISMATCH'
+      );
+    }
+
+    if (
+      input.paymentMethod === PaymentMethod.STELLAR_CLASSIC &&
+      invoice.currencyType === CurrencyType.SOROBAN_TOKEN
+    ) {
+      throw Errors.paymentVerificationFailed(
+        'Soroban token invoices must be settled through the InvoiceRegistry contract.',
+        'PAYMENT_METHOD_MISMATCH'
+      );
+    }
+
+    // 4. Dispatch to verification pipeline depending on payment method
     let payerAddress = input.payerWalletAddress || 'UNKNOWN';
     let recipientAddress = invoice.merchant.stellarAddress;
     let assetIdentifier = invoice.assetCode;
@@ -160,25 +183,47 @@ export class PaymentVerificationService {
       const rawAmountStr = matchingOp.amount || matchingOp.dest_amount;
       transferredStroops = parseDecimalStringToStroops(rawAmountStr);
     } else {
-      // Pathway B: Soroban Smart Contract Token (Soroban RPC)
-      const sorobanTx = await sorobanClient.getTransaction(txHash);
-      if (!sorobanTx) {
-        throw Errors.paymentVerificationFailed('Soroban transaction not found on RPC node.', 'TRANSACTION_NOT_FOUND');
-      }
-
-      if (sorobanTx.status !== 'SUCCESS') {
+      // Pathway B: Soroban InvoiceRegistry settlement (Soroban RPC).
+      // A successful transaction hash proves nothing on its own: we require the
+      // contract's `paid` event for this exact invoice inside that transaction.
+      if (!invoice.onchainInvoiceId) {
         throw Errors.paymentVerificationFailed(
-          `Soroban transaction status is "${sorobanTx.status}". Settlement not confirmed.`,
-          'TRANSACTION_FAILED'
+          'Invoice has not been registered in the InvoiceRegistry contract.',
+          'INVOICE_NOT_ANCHORED'
         );
       }
 
-      ledgerSequence = sorobanTx.ledger || 0;
-      transferredStroops = invoice.amountStroops; // In contract pay_invoice, exact amount from storage is transferred
-      assetIdentifier = invoice.tokenContractId || invoice.assetCode;
+      const tokenContractId = resolveInvoiceToken(invoice);
+      if (!tokenContractId) {
+        throw Errors.paymentVerificationFailed(
+          'Invoice has no SEP-41 token contract configured.',
+          'SOROBAN_TOKEN_REQUIRED'
+        );
+      }
+
+      try {
+        const settlement = await sorobanClient.verifyInvoicePayment({
+          txHash,
+          invoiceIdHex: invoice.onchainInvoiceId,
+          expectedIssuer: invoice.merchant.stellarAddress,
+          expectedToken: tokenContractId,
+          minimumAmount: invoice.amountStroops,
+        });
+
+        payerAddress = settlement.payer;
+        recipientAddress = settlement.issuer;
+        assetIdentifier = settlement.token;
+        transferredStroops = settlement.amount;
+        ledgerSequence = settlement.ledger;
+      } catch (err) {
+        if (err instanceof SorobanVerificationError) {
+          throw Errors.paymentVerificationFailed(err.message, err.code);
+        }
+        throw Errors.upstreamRpc('Unable to verify the settlement against Soroban RPC.');
+      }
     }
 
-    // 4. Verify Amount
+    // 5. Verify Amount
     const requiredStroops = invoice.amountStroops;
     const isUnderpaid = transferredStroops < requiredStroops;
 
@@ -212,7 +257,7 @@ export class PaymentVerificationService {
       );
     }
 
-    // 5. Payment is confirmed! Execute atomic database update
+    // 6. Payment is confirmed! Execute atomic database update
     const excessStroops = transferredStroops > requiredStroops ? transferredStroops - requiredStroops : 0n;
     const verifiedAt = new Date();
 

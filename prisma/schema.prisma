@@ -135,6 +135,30 @@ model Payment {
   @@map("payments")
 }
 
+model SorobanEvent {
+  id             String    @id
+  contractId     String
+  ledger         Int
+  txHash         String
+  name           String
+  invoiceId      String?
+  ledgerClosedAt DateTime?
+  payload        Json
+  indexedAt      DateTime  @default(now())
+
+  @@index([invoiceId, name])
+  @@index([ledger])
+  @@map("soroban_events")
+}
+
+model IndexerCursor {
+  id         Int      @id
+  lastLedger Int
+  updatedAt  DateTime @updatedAt
+
+  @@map("indexer_cursors")
+}
+
 model AuditLog {
   id         String   @id @default(uuid()) @db.Uuid
   invoiceId  String   @db.Uuid

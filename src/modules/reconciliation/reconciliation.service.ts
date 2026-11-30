@@ -1,6 +1,7 @@
 import { InvoiceStatus } from '@prisma/client';
 import { prisma } from '../../db/prisma.js';
 import { logger } from '../../logger/index.js';
+import { onchainInvoiceService } from '../onchain/onchain-invoice.service.js';
 
 export interface ReconciliationStats {
   lastRunAt: string | null;
@@ -8,6 +9,7 @@ export interface ReconciliationStats {
   lastError: string | null;
   consecutiveFailures: number;
   totalOverdueReconciled: number;
+  totalPaidSynced: number;
   isRunning: boolean;
 }
 
@@ -20,6 +22,7 @@ export class ReconciliationService {
     lastError: null,
     consecutiveFailures: 0,
     totalOverdueReconciled: 0,
+    totalPaidSynced: 0,
     isRunning: false,
   };
 
@@ -94,11 +97,36 @@ export class ReconciliationService {
   }
 
   /**
+   * Pulls settlement state from the InvoiceRegistry contract. This is the
+   * recovery path for payers who settle on-chain but never call the REST
+   * verification endpoint.
+   */
+  async reconcilePaidInvoicesFromChain(): Promise<number> {
+    try {
+      const result = await onchainInvoiceService.reconcileFromChain();
+      if (result.synced > 0) {
+        logger.info(
+          { scanned: result.scanned, synced: result.synced },
+          'Reconciliation worker settled invoices from Soroban events'
+        );
+      }
+      return result.synced;
+    } catch (err) {
+      // Chain sync is an independent phase: a transient RPC/database failure
+      // must not roll back the overdue-invoice reconciliation that just passed.
+      logger.warn({ err }, 'Soroban settlement reconciliation phase failed; continuing');
+      return 0;
+    }
+  }
+
+  /**
    * Executes a full reconciliation cycle.
    * Fully fault-tolerant: Catches any database or network exception, records diagnostic telemetry,
    * and preserves application stability.
    */
-  async runCycle(asOfDate: Date = new Date()): Promise<{ success: boolean; transitioned: number; error?: string }> {
+  async runCycle(
+    asOfDate: Date = new Date()
+  ): Promise<{ success: boolean; transitioned: number; synced?: number; error?: string }> {
     if (this.isRunning) {
       logger.debug('Reconciliation cycle already in progress; skipping duplicate trigger.');
       return { success: false, transitioned: 0, error: 'Reconciliation already in progress' };
@@ -110,14 +138,16 @@ export class ReconciliationService {
 
     try {
       const transitioned = await this.reconcileOverdueInvoices(asOfDate);
+      const synced = await this.reconcilePaidInvoicesFromChain();
 
       // Successfully finished cycle: reset error state
       this.stats.lastSuccessAt = new Date().toISOString();
       this.stats.lastError = null;
       this.stats.consecutiveFailures = 0;
       this.stats.totalOverdueReconciled += transitioned;
+      this.stats.totalPaidSynced += synced;
 
-      return { success: true, transitioned };
+      return { success: true, transitioned, synced };
     } catch (err: unknown) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       this.stats.lastError = errorMessage;
@@ -155,6 +185,7 @@ export class ReconciliationService {
       lastError: null,
       consecutiveFailures: 0,
       totalOverdueReconciled: 0,
+      totalPaidSynced: 0,
       isRunning: false,
     };
   }

@@ -13,7 +13,14 @@
     "prisma:deploy": "prisma migrate deploy",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage"
+    "test:coverage": "vitest run --coverage",
+    "test:e2e": "RUN_TESTNET_E2E=true vitest run tests/e2e",
+    "contract:build": "stellar contract build --manifest-path contracts/invoice-registry/Cargo.toml",
+    "contract:test": "cargo test --manifest-path contracts/invoice-registry/Cargo.toml",
+    "contract:fmt": "cargo fmt --manifest-path contracts/invoice-registry/Cargo.toml -- --check",
+    "contract:lint": "cargo clippy --manifest-path contracts/invoice-registry/Cargo.toml --all-targets -- -D warnings",
+    "deploy:testnet": "tsx scripts/deploy_testnet.ts",
+    "events:index": "tsx scripts/index_events.ts"
   },
   "keywords": [
     "stellar",

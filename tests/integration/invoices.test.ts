@@ -65,7 +65,7 @@ describe('Invoice Management & Lifecycle Rules', () => {
           taxRateBps: 500, // 5%
           discountMinor: '1000000', // 0.1 XLM discount
           issueDate: '2026-10-20',
-          dueDate: '2026-11-20',
+          dueDate: '2099-12-31',
           items: [
             {
               description: 'Frontend Architecture Review',
@@ -130,7 +130,7 @@ describe('Invoice Management & Lifecycle Rules', () => {
         payload: {
           clientId,
           issueDate: '2026-10-20',
-          dueDate: '2026-11-20',
+          dueDate: '2099-12-31',
           items: [],
         },
       });

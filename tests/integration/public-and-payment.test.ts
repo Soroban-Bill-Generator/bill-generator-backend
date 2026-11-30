@@ -5,7 +5,10 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { buildApp } from '../../src/app.js';
 import { prisma } from '../../src/db/prisma.js';
 import { horizonClient } from '../../src/stellar/horizon.client.js';
-import { sorobanClient } from '../../src/stellar/soroban.client.js';
+import {
+  sorobanClient,
+  SorobanVerificationError,
+} from '../../src/stellar/soroban.client.js';
 
 describe('Public Invoice Portal & Payment Verification Engine', () => {
   let app: FastifyInstance;
@@ -64,7 +67,7 @@ describe('Public Invoice Portal & Payment Verification Engine', () => {
         assetCode: 'XLM',
         notes: 'Secret internal merchant memo for draft',
         issueDate: '2026-10-20',
-        dueDate: '2026-11-20',
+        dueDate: '2099-12-31',
         items: [
           {
             description: 'Audit Consulting',
@@ -87,7 +90,7 @@ describe('Public Invoice Portal & Payment Verification Engine', () => {
         assetCode: 'XLM',
         notes: 'Secret internal merchant memo',
         issueDate: '2026-10-20',
-        dueDate: '2026-11-20',
+        dueDate: '2099-12-31',
         items: [
           {
             description: 'Engineering Services',
@@ -396,7 +399,7 @@ describe('Public Invoice Portal & Payment Verification Engine', () => {
         payload: {
           clientId,
           issueDate: '2026-10-20',
-          dueDate: '2026-11-20',
+          dueDate: '2099-12-31',
           items: [{ description: 'Second Job', quantityScale4: '10000', unitPriceMinor: '10000000' }],
         },
       });
@@ -441,7 +444,7 @@ describe('Public Invoice Portal & Payment Verification Engine', () => {
           assetCode: 'USDC',
           tokenContractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
           issueDate: '2026-10-20',
-          dueDate: '2026-11-20',
+          dueDate: '2099-12-31',
           items: [{ description: 'Soroban Token Payment', quantityScale4: '10000', unitPriceMinor: '50000000' }],
         },
       });
@@ -455,11 +458,18 @@ describe('Public Invoice Portal & Payment Verification Engine', () => {
       });
     });
 
-    it('verifies successful Soroban contract payment via RPC response', async () => {
-      vi.spyOn(sorobanClient, 'getTransaction').mockResolvedValueOnce({
-        status: 'SUCCESS',
+    it('verifies a Soroban settlement only when the contract paid event matches', async () => {
+      const payer = Keypair.random().publicKey();
+
+      vi.spyOn(sorobanClient, 'verifyInvoicePayment').mockResolvedValueOnce({
+        txHash: sorobanTxHash,
         ledger: 555666,
-      } as any);
+        ledgerClosedAt: new Date().toISOString(),
+        payer,
+        issuer: merchantStellarAddress,
+        token: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        amount: 50_000_000n,
+      });
 
       const res = await app.inject({
         method: 'POST',
@@ -467,7 +477,7 @@ describe('Public Invoice Portal & Payment Verification Engine', () => {
         payload: {
           transactionHash: sorobanTxHash,
           paymentMethod: 'SOROBAN_TOKEN',
-          payerWalletAddress: Keypair.random().publicKey(),
+          payerWalletAddress: payer,
         },
       });
 
@@ -475,6 +485,54 @@ describe('Public Invoice Portal & Payment Verification Engine', () => {
       const body = JSON.parse(res.payload);
       expect(body.data.status).toBe('CONFIRMED');
       expect(body.data.invoiceStatus).toBe('PAID');
+      expect(body.data.amountStroops).toBe('50000000');
+    });
+
+    it('rejects a successful Soroban transaction that lacks the invoice paid event', async () => {
+      // Use a fresh invoice: the previous test already settled its invoice, and
+      // a PAID invoice short-circuits verification before any RPC call.
+      const createRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/invoices',
+        headers: { authorization: `Bearer ${merchantToken}` },
+        payload: {
+          clientId,
+          currencyType: 'SOROBAN_TOKEN',
+          assetCode: 'USDC',
+          tokenContractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          issueDate: '2026-10-20',
+          dueDate: '2099-12-31',
+          items: [
+            { description: 'Unproven settlement', quantityScale4: '10000', unitPriceMinor: '50000000' },
+          ],
+        },
+      });
+      const unproven = JSON.parse(createRes.payload).data;
+      await app.inject({
+        method: 'POST',
+        url: `/api/v1/invoices/${unproven.id}/issue`,
+        headers: { authorization: `Bearer ${merchantToken}` },
+      });
+
+      vi.spyOn(sorobanClient, 'verifyInvoicePayment').mockRejectedValueOnce(
+        new SorobanVerificationError(
+          'PAYMENT_EVENT_NOT_FOUND',
+          'Transaction does not contain a paid event for this invoice.'
+        )
+      );
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/public/invoices/${unproven.publicToken}/verify-payment`,
+        payload: {
+          transactionHash: randomBytes(32).toString('hex'),
+          paymentMethod: 'SOROBAN_TOKEN',
+        },
+      });
+
+      expect(res.statusCode).toBe(422);
+      const body = JSON.parse(res.payload);
+      expect(body.code).toBe('PAYMENT_EVENT_NOT_FOUND');
     });
   });
 });

@@ -4,9 +4,11 @@ import {
   CreateInvoiceSchema,
   UpdateInvoiceSchema,
   ListInvoicesQuerySchema,
+  SubmitOnchainXdrSchema,
 } from '../modules/invoices/invoices.schemas.js';
 import { IdParamSchema } from '../modules/clients/clients.schemas.js';
 import { invoicesService } from '../modules/invoices/invoices.service.js';
+import { onchainInvoiceService } from '../modules/onchain/onchain-invoice.service.js';
 
 export async function invoicesRoutes(fastify: FastifyInstance) {
   fastify.get('/invoices', { preHandler: requireAuth }, async (req, reply) => {
@@ -44,6 +46,32 @@ export async function invoicesRoutes(fastify: FastifyInstance) {
     const { id } = IdParamSchema.parse(req.params);
     const cancelled = await invoicesService.cancelInvoice(req.merchant.id, id);
     return reply.status(200).send({ data: cancelled });
+  });
+
+  // Returns the contract's view of the invoice alongside the database view.
+  fastify.get('/invoices/:id/onchain', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = IdParamSchema.parse(req.params);
+    const status = await onchainInvoiceService.getInvoiceStatus(req.merchant.id, id);
+    return reply.status(200).send({ data: status });
+  });
+
+  // Builds an unsigned create_invoice transaction for the merchant to sign.
+  fastify.post('/invoices/:id/onchain/prepare-issue', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = IdParamSchema.parse(req.params);
+    const prepared = await onchainInvoiceService.prepareIssue(req.merchant.id, id);
+    return reply.status(200).send({ data: prepared });
+  });
+
+  // Submits the signed registration transaction and verifies chain state.
+  fastify.post('/invoices/:id/onchain/submit', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = IdParamSchema.parse(req.params);
+    const input = SubmitOnchainXdrSchema.parse(req.body);
+    const result = await onchainInvoiceService.submitIssue(
+      req.merchant.id,
+      id,
+      input.signedXdr
+    );
+    return reply.status(201).send({ data: result });
   });
 
   fastify.get('/invoices/:id/pdf', { preHandler: requireAuth }, async (req, reply) => {

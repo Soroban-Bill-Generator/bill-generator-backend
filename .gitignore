@@ -10,4 +10,8 @@ build/
 *.log
 coverage/
 .DS_Store
+
+# Rust / Soroban build artifacts
+contracts/**/target/
+contracts/**/test_snapshots/
 scratch_*.ts

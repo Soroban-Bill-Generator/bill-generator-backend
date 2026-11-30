@@ -490,6 +490,132 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
 
+  /invoices/{id}/onchain:
+    get:
+      tags: [On-chain Settlement]
+      summary: Compare invoice database and contract state
+      description: Reads the InvoiceRegistry record via read-only Soroban simulation and returns it alongside the database status. Requires the invoice to be issued.
+      security:
+        - BearerAuth: []
+      operationId: getInvoiceOnchainStatus
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Database and on-chain views of the invoice.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      invoiceId:
+                        type: string
+                        format: uuid
+                      onchainInvoiceId:
+                        type: string
+                        pattern: '^0x[0-9a-f]{64}$'
+                      tokenContractId:
+                        type: string
+                        nullable: true
+                      registered:
+                        type: boolean
+                      databaseStatus:
+                        $ref: '#/components/schemas/InvoiceStatus'
+                      onchain:
+                        type: object
+                        nullable: true
+        '401':
+          $ref: '#/components/responses/401Unauthorized'
+        '404':
+          $ref: '#/components/responses/404NotFound'
+        '422':
+          $ref: '#/components/responses/422UnprocessableEntity'
+
+  /invoices/{id}/onchain/prepare-issue:
+    post:
+      tags: [On-chain Settlement]
+      summary: Prepare an unsigned invoice registration
+      description: Builds an unsigned create_invoice transaction for the merchant to sign with their own wallet. The backend never holds merchant keys. Rejects invoices that are not ISSUED/OVERDUE, Stellar Classic invoices, and invoices already registered on-chain.
+      security:
+        - BearerAuth: []
+      operationId: prepareOnchainInvoice
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      responses:
+        '200':
+          description: Unsigned transaction envelope and its metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      xdr:
+                        type: string
+                        description: Base64 transaction envelope to sign
+                      contractId:
+                        type: string
+                      invoiceId:
+                        type: string
+                        format: uuid
+                      onchainInvoiceId:
+                        type: string
+                      networkPassphrase:
+                        type: string
+                      tokenContractId:
+                        type: string
+                      amountStroops:
+                        type: string
+        '401':
+          $ref: '#/components/responses/401Unauthorized'
+        '404':
+          $ref: '#/components/responses/404NotFound'
+        '409':
+          $ref: '#/components/responses/409Conflict'
+        '422':
+          $ref: '#/components/responses/422UnprocessableEntity'
+
+  /invoices/{id}/onchain/submit:
+    post:
+      tags: [On-chain Settlement]
+      summary: Submit a signed invoice registration
+      description: Submits the merchant-signed create_invoice transaction and verifies the on-chain issuer, token, amount, memo and content hash against the database before recording the registration.
+      security:
+        - BearerAuth: []
+      operationId: submitOnchainInvoice
+      parameters:
+        - $ref: '#/components/parameters/IdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitOnchainXdrRequest'
+      responses:
+        '201':
+          description: Registration verified on-chain.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OnchainSubmitResponse'
+        '400':
+          $ref: '#/components/responses/400BadRequest'
+        '401':
+          $ref: '#/components/responses/401Unauthorized'
+        '404':
+          $ref: '#/components/responses/404NotFound'
+        '409':
+          $ref: '#/components/responses/409Conflict'
+        '422':
+          $ref: '#/components/responses/422UnprocessableEntity'
+
   /invoices/{id}/cancel:
     post:
       tags: [Invoices]
@@ -623,7 +749,7 @@ paths:
     post:
       tags: [Public Invoices & Payment]
       summary: Submit transaction for cryptographic verification
-      description: Direct query to Horizon / Soroban RPC. Verified atomically with database row locking.
+      description: Verifies against Horizon (Stellar Classic) or proof-of-settlement against the Soroban InvoiceRegistry. For Soroban, a successful transaction is not sufficient. The transaction must contain the contract's `paid` event for this exact invoice with a matching issuer, token and adequate amount. Verified atomically with database row locking.
       operationId: verifyPublicPayment
       parameters:
         - name: publicToken
@@ -660,6 +786,53 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
+
+  /public/invoices/{publicToken}/sync:
+    post:
+      tags: [Public Invoices & Payment]
+      summary: Settle invoice from on-chain paid event
+      description: Chain-first reconciliation. Scans the InvoiceRegistry `paid` event for the invoice and settles the database when the event proves payment. Payers do not need to prove payment themselves. Returns `synced=false` with a reason when no settlement event is found.
+      operationId: syncPublicInvoiceFromChain
+      parameters:
+        - name: publicToken
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Current settlement state after the chain sync attempt.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      invoiceNumber:
+                        type: string
+                      onchainInvoiceId:
+                        type: string
+                      status:
+                        $ref: '#/components/schemas/InvoiceStatus'
+                      paidAt:
+                        type: string
+                        format: date-time
+                        nullable: true
+                      txHash:
+                        type: string
+                        nullable: true
+                      synced:
+                        type: boolean
+                      reason:
+                        type: string
+                        nullable: true
+        '404':
+          $ref: '#/components/responses/404NotFound'
+        '422':
+          $ref: '#/components/responses/422UnprocessableEntity'
 
   /public/invoices/{publicToken}/status:
     get:
@@ -765,6 +938,18 @@ components:
             $ref: '#/components/schemas/ProblemDetails'
     404NotFound:
       description: The requested resource does not exist.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    409Conflict:
+      description: The resource is in a state that conflicts with the requested transition.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
+    422UnprocessableEntity:
+      description: The request is well-formed but cannot be processed (invalid on-chain state, wrong asset, unanchored invoice, or failed settlement proof).
       content:
         application/problem+json:
           schema:
@@ -1333,6 +1518,32 @@ components:
         payerWalletAddress:
           type: string
           example: GABC...
+
+    SubmitOnchainXdrRequest:
+      type: object
+      required: [signedXdr]
+      properties:
+        signedXdr:
+          type: string
+          maxLength: 200000
+          description: Base64-encoded, merchant-signed Soroban transaction envelope
+
+    OnchainSubmitResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          properties:
+            invoiceId:
+              type: string
+              format: uuid
+            transactionHash:
+              type: string
+            ledger:
+              type: integer
+            onchain:
+              type: object
 
     VerifyPaymentSuccessResponse:
       type: object
